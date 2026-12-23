@@ -1,0 +1,192 @@
+# Modified for ReVuE.
+import os
+import json
+from typing import Dict, List, Tuple, Any, Union
+import pandas as pd
+import warnings
+
+from vlmeval.dataset.image_base import ImageBaseDataset
+from vlmeval.smp import misc, file
+from vlmeval import utils
+from vlmeval.dataset.utils import build_judge
+
+
+def auxeval(judge_model: Any, line: pd.Series, **kwargs: Any) -> Dict[str, Any]:
+    failure_result = {"extract_answer": "Failed to parse response", "score": 0.0}
+    prompt = line["grading_query"].replace("{PREDICTION}", line["prediction"])
+
+    retry = kwargs.get("retry", 10)
+    max_tokens = kwargs.get("max_tokens", 256)
+    temperature = kwargs.get("temperature", 0)
+    seed = kwargs.get("seed", 42)
+    top_p = kwargs.get("top_p", 1)
+
+    for _ in range(retry):
+        try:
+            response = judge_model.generate(
+                prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                seed=seed,
+                top_p=top_p,
+            )
+            content = json.loads(response)
+            if not isinstance(content, dict):
+                return failure_result
+            if "score" not in content or "extract_answer" not in content:
+                return failure_result
+            return content
+        except Exception:
+            continue
+
+    return failure_result
+
+
+def qid2category(mode: str) -> Tuple[Dict[int, str], str]:
+    if mode == "descriptive":
+        index_col = "qid"
+        return {
+            1: "Information Extraction",
+            2: "Information Extraction",
+            3: "Information Extraction",
+            4: "Information Extraction",
+            5: "Information Extraction",
+            6: "Information Extraction",
+            7: "Information Extraction",
+            8: "Enumeration",
+            9: "Enumeration",
+            10: "Counting",
+            11: "Pattern Recognition",
+            12: "Counting",
+            13: "Enumeration",
+            14: "Enumeration",
+            15: "Enumeration",
+            16: "Pattern Recognition",
+            17: "Compositionality",
+            18: "Pattern Recognition",
+            19: "Counting",
+        }, index_col
+    elif mode == "reasoning":
+        index_col = "inst_category"
+        return {
+            1: "Text-in-Chart",
+            2: "Text-in-General",
+            3: "Number-in-Chart",
+            4: "Number-in-General",
+        }, index_col
+    else:
+        raise ValueError(f"Invalid mode: {mode}")
+
+
+class CharXiv(ImageBaseDataset):
+    TYPE = "VQA"
+    DATASET_URL = {
+        "CharXiv_descriptive_val": "http://opencompass.openxlab.space/utils/VLMEval/CharXiv_descriptive_val.tsv",
+        "CharXiv_reasoning_val": "http://opencompass.openxlab.space/utils/VLMEval/CharXiv_reasoning_val.tsv",
+    }
+    DATASET_MD5 = {
+        "CharXiv_descriptive_val": "e165037032f169a59dd09ea5d7ad3073",
+        "CharXiv_reasoning_val": "98eeff269b40726982627b19338ccd45",
+    }
+
+    def build_prompt(self, line: Union[int, pd.Series]) -> List[Dict[str, str]]:
+        if isinstance(line, int):
+            line = self.data.iloc[line]
+
+        if self.meta_only:
+            tgt_path = misc.toliststr(line["image"])
+        else:
+            tgt_path = self.dump_image(line)
+
+        messages = [{"type": "image", "value": tgt_path[0]}]
+        messages.append({"type": "text", "value": line["question"]})
+        return messages
+
+    def get_scores(self, result_file: str) -> pd.DataFrame:
+        data = file.load(result_file)
+
+        if "descriptive" in self.dataset_name:
+            mode = "descriptive"
+        elif "reasoning" in self.dataset_name:
+            mode = "reasoning"
+        else:
+            raise ValueError(f"Invalid dataset name: {self.dataset_name}")
+
+        category_map, index_col = qid2category(mode)
+
+        scores_by_category = {}
+        for _, row in data.iterrows():
+            category = category_map[row[index_col]]
+            if category not in scores_by_category:
+                scores_by_category[category] = []
+            scores_by_category[category].append(row["score"])
+
+        result = {}
+        for category, scores in scores_by_category.items():
+            result[category] = [sum(scores) / len(scores)]
+
+        result["Overall"] = [
+            sum(sum(scores) for scores in scores_by_category.values()) / len(data)
+        ]
+
+        return pd.DataFrame(result)
+
+    def evaluate(self, eval_file: str, **judge_kwargs: Any) -> pd.DataFrame:
+        if "LOCAL_LLM" in os.environ:
+            judge_model = os.path.basename(os.environ.get("LOCAL_LLM"))
+        else:
+            judge_model = judge_kwargs.get("model", "gpt-4o-mini")
+
+        if judge_model != "gpt-4o-mini":
+            warnings.warn(
+                f"The judge_model '{judge_model}' is not gpt-4o-mini. Evaluation results may not be accurate."
+            )
+
+        judge_model = build_judge(model=judge_model, **judge_kwargs)
+        judge_model_name = judge_model.model
+
+        suffix = eval_file.split(".")[-1]
+        result_file = eval_file.replace(f".{suffix}", f"_{judge_model_name}.xlsx")
+        temp_result_file = eval_file.replace(f".{suffix}", f"_{judge_model_name}.pkl")
+        score_file = result_file.replace(".xlsx", "_acc.csv")
+
+        if os.path.exists(result_file):
+            score = self.get_scores(result_file)
+            file.dump(score, score_file)
+            return score
+
+        data = file.load(eval_file)
+        if "score" not in data.columns:
+            data["score"] = 0
+        if "extract_answer" not in data.columns:
+            data["extract_answer"] = ""
+
+        processed_results = {}
+        if os.path.exists(temp_result_file):
+            processed_results = file.load(temp_result_file)
+
+        indices = [i for i in range(len(data)) if i not in processed_results]
+        tups = [(judge_model, data.iloc[i]) for i in range(len(data)) if i not in processed_results]
+
+        nproc = judge_kwargs.pop("nproc", 4)
+        if len(indices):
+            utils.track_progress_rich(
+                auxeval,
+                tups,
+                nproc=nproc,
+                chunksize=nproc,
+                keys=indices,
+                save=temp_result_file,
+                **judge_kwargs,
+            )
+            processed_results = file.load(temp_result_file)
+
+        data["score"] = data.apply(lambda x: processed_results[x.name]["score"], axis=1)
+        data["extract_answer"] = data.apply(
+            lambda x: processed_results[x.name]["extract_answer"], axis=1
+        )
+
+        file.dump(data, result_file)
+        score = self.get_scores(result_file)
+        file.dump(score, score_file)
+        return score

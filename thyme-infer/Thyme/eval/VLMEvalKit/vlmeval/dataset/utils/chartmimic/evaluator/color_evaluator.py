@@ -1,0 +1,225 @@
+# flake8: noqa
+# Modified for ReVuE.
+from typing import List, Tuple
+
+import os
+
+from ..eval_configs.global_config import run_script_safe
+
+
+from itertools import permutations
+from multiprocessing import Pool, cpu_count
+from .color_utils import group_color, calculate_similarity_single
+
+from multiprocessing import Process
+
+
+def calculate_similarity_for_permutation(args):
+    shorter, perm = args
+    current_similarity = sum(
+        calculate_similarity_single(c1, c2) for c1, c2 in zip(shorter, perm)
+    )
+    return current_similarity
+
+
+class ColorEvaluator:
+
+    def __init__(self) -> None:
+        self.metrics = {
+            "precision": 0,
+            "recall": 0,
+            "f1": 0,
+        }
+
+    def __call__(self, generation_code_file, golden_code_file):
+
+        self.golden_code_file = golden_code_file
+
+        generation_colors = self._log_colors(generation_code_file)
+        golden_colors = self._log_colors(golden_code_file)
+
+        self._calculate_metrics(generation_colors, golden_colors)
+
+    def _log_colors(self, code_file):
+        with open(code_file, "r") as f:
+            lines = f.readlines()
+        code = "".join(lines)
+
+        prefix = self._get_prefix()
+        output_file = code_file.replace(".py", "_log_colors.txt")
+        suffix = self._get_suffix(output_file)
+        code = prefix + code + suffix
+
+        code_log_texts_file = code_file.replace(".py", "_log_colors.py")
+        with open(code_log_texts_file, "w") as f:
+            f.write(code)
+
+        success = run_script_safe(code_log_texts_file)
+        if not success:
+            print("Skip downstream logic due to previous failure.")
+
+        if os.path.exists(output_file):
+            with open(output_file, "r") as f:
+                colors = f.read()
+                try:
+                    colors = eval(colors)
+                except BaseException:
+                    colors = []
+            os.remove(output_file)
+        else:
+            colors = []
+
+        os.remove(code_log_texts_file)
+
+        return colors
+
+    def _calculate_metrics(
+        self, generation_colors: List[Tuple], golden_colors: List[Tuple]
+    ):
+        generation_colors = list(generation_colors)
+        golden_colors = list(golden_colors)
+
+        if len(generation_colors) == 0 or len(golden_colors) == 0:
+            self.metrics["precision"] = 0
+            self.metrics["recall"] = 0
+            self.metrics["f1"] = 0
+            return
+
+        group_generation_colors = group_color(generation_colors)
+        group_golden_colors = group_color(golden_colors)
+
+        def calculate_similarity_serial(lst1, lst2):
+            if len(lst1) == 0 or len(lst2) == 0:
+                return 0
+
+            shorter, longer = (lst1, lst2) if len(lst1) <= len(lst2) else (lst2, lst1)
+
+            max_total_similarity = float("-inf")
+            best_index = None
+
+            for perm in permutations(longer, len(shorter)):
+                current_similarity = sum(
+                    calculate_similarity_single(c1, c2) for c1, c2 in zip(shorter, perm)
+                )
+                current_similarity /= len(shorter)
+
+                if current_similarity > max_total_similarity:
+                    max_total_similarity = current_similarity
+                    best_index = [shorter, perm]
+
+            for i1, i2 in zip(best_index[0], best_index[1]):
+                print(i1, i2)
+            tmp_similarity = sum(
+                calculate_similarity_single(c1, c2)
+                for c1, c2 in zip(best_index[0], best_index[1])
+            ) / len(shorter)
+            print("tmp_similarity", tmp_similarity)
+
+            return max_total_similarity
+
+        def calculate_similarity_parallel(lst1, lst2):
+            if len(lst1) == 0 or len(lst2) == 0:
+                return 0
+
+            shorter, longer = (lst1, lst2) if len(lst1) <= len(lst2) else (lst2, lst1)
+            perms = permutations(longer, len(shorter))
+
+            with Pool(processes=cpu_count()) as pool:
+                similarities = pool.map(
+                    calculate_similarity_for_permutation,
+                    [(shorter, perm) for perm in perms],
+                )
+
+            return max(similarities)
+
+        merged_color_group = list(
+            set(list(group_generation_colors.keys()) + list(group_golden_colors.keys()))
+        )
+        for color in merged_color_group:
+            if color not in group_generation_colors:
+                group_generation_colors[color] = []
+            if color not in group_golden_colors:
+                group_golden_colors[color] = []
+
+        max_set_similarity = 0
+
+        for color in merged_color_group:
+            max_set_similarity += calculate_similarity_parallel(
+                group_generation_colors[color], group_golden_colors[color]
+            )
+
+        self.metrics["precision"] = (
+            max_set_similarity / len(generation_colors)
+            if len(generation_colors) != 0
+            else 0
+        )
+        if "box" in self.golden_code_file:
+            self.metrics["recall"] = (
+                max_set_similarity / len(golden_colors)
+                if len(golden_colors) != 0
+                else 0
+            )
+        else:
+            self.metrics["recall"] = max_set_similarity / len(golden_colors)
+        if self.metrics["precision"] + self.metrics["recall"] == 0:
+            self.metrics["f1"] = 0
+        else:
+            self.metrics["f1"] = (
+                2
+                * self.metrics["precision"]
+                * self.metrics["recall"]
+                / (self.metrics["precision"] + self.metrics["recall"])
+            )
+
+        return
+
+    def _get_prefix(self):
+        with open(
+            os.environ["VLMEVAL_CHARTMIMIC_UTILS_PATH"]
+            + "/evaluator/color_evaluator_prefix.py",
+            "r",
+        ) as f:
+            prefix = f.read()
+        return prefix
+
+    def _get_suffix(self, output_file):
+        return f"""
+drawed_colors = list(set(drawed_colors))
+drawed_colors = update_drawed_colors(drawed_objects)
+if len(drawed_colors) > 10:
+    drawed_colors = filter_color(drawed_colors)
+# print("drawed_colors", drawed_colors)
+# print("len(drawed_colors)", len(drawed_colors))
+# print("Length of drawed_obejcts", len(drawed_objects))
+# print("drawed_objects", drawed_objects)
+with open('{output_file}', 'w') as f:
+    f.write(str(drawed_colors))
+"""
+
+
+if __name__ == "__main__":
+
+    evaluator = ColorEvaluator()
+
+    golden_code_dir = f"{os.environ['PROJECT_PATH']}/dataset/ori_500/"
+    generation_code_dir = f"{os.environ['PROJECT_PATH']}/results/chart2code_Phi-3-vision-128k-instruct_DirectAgent_results/direct/"
+
+    golden_code_files = [f for f in os.listdir(golden_code_dir) if f.endswith(".py")]
+
+    def _muti_process_run(rank, data, num_processes):
+        for i in range(rank, len(data), num_processes):
+            golden_code_file = data[i]
+            generation_code_file = generation_code_dir + golden_code_file
+            evaluator(generation_code_file, golden_code_dir + golden_code_file)
+
+    evaluator = ColorEvaluator()
+    processes = []
+    num_processes = 20
+    for rank in range(num_processes):
+        p = Process(
+            target=_muti_process_run, args=(rank, golden_code_files, num_processes)
+        )
+        p.start()
+        processes.append(p)
+    for p in processes:
+        p.join()

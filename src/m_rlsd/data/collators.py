@@ -1,0 +1,47 @@
+from typing import Any
+
+import torch
+from torch.utils.data import default_collate
+
+from m_rlsd.data.text_dataset import TextOPDExample
+
+
+class TextOPDCollator:
+    def __init__(self, tokenizer: Any, max_prompt_length: int = 512, max_response_length: int = 512):
+        self.tokenizer = tokenizer
+        self.max_prompt_length = max_prompt_length
+        self.max_response_length = max_response_length
+        
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+    
+    def __call__(self, batch: list[TextOPDExample]) -> dict[str, Any]:
+        ids = [ex.id for ex in batch]
+        answers = [ex.answer for ex in batch]
+        
+        prompts = [ex.prompt for ex in batch]
+        prompt_encoded = self.tokenizer(
+            prompts,
+            max_length=self.max_prompt_length,
+            padding=True,
+            truncation=True,
+            return_tensors="pt",
+        )
+        
+        contexts = [ex.privileged_context for ex in batch]
+        context_encoded = self.tokenizer(
+            contexts,
+            max_length=self.max_response_length,
+            padding=True,
+            truncation=True,
+            return_tensors="pt",
+        )
+        
+        return {
+            "ids": ids,
+            "prompt_input_ids": prompt_encoded["input_ids"],
+            "prompt_attention_mask": prompt_encoded["attention_mask"],
+            "privileged_input_ids": context_encoded["input_ids"],
+            "privileged_attention_mask": context_encoded["attention_mask"],
+            "answers": answers,
+        }
